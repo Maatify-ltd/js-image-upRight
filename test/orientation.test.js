@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeOrientation } from '../src/orientation.js';
+import { normalizeOrientation, normalizeOrientationWithResult } from '../src/orientation.js';
 
 function makeFakeCanvas(blobContent) {
     return {
@@ -80,20 +80,45 @@ function buildPlainJpeg() {
     return new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
 }
 
-/** A PNG with a real `eXIf` chunk carrying the given orientation. */
-function buildPngWithOrientation(orientation, littleEndian = true) {
-    const tiff = buildTiffOrientationBytes(orientation, littleEndian);
-    const bytes = new Uint8Array(8 + 4 + 4 + tiff.length + 4);
-    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0); // PNG signature
-    new DataView(bytes.buffer).setUint32(8, tiff.length, false); // chunk length
-    bytes.set([0x65, 0x58, 0x49, 0x66], 12); // "eXIf"
-    bytes.set(tiff, 16);
-    return bytes; // trailing CRC left as zero — the parser never checks it
+/** A PNG chunk: 4-byte length, 4-byte type, payload, 4-byte (unchecked) CRC. */
+function buildPngChunk(type, payload = new Uint8Array(0)) {
+    const chunk = new Uint8Array(4 + 4 + payload.length + 4);
+    new DataView(chunk.buffer).setUint32(0, payload.length, false);
+    for (let i = 0; i < 4; i++) chunk[4 + i] = type.charCodeAt(i);
+    chunk.set(payload, 8);
+    return chunk;
 }
 
-/** A valid-but-empty PNG (just the signature, no chunks at all). */
+function concatBytes(parts) {
+    const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+        out.set(part, at);
+        at += part.length;
+    }
+    return out;
+}
+
+const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** A PNG with a real `eXIf` chunk carrying the given orientation. */
+function buildPngWithOrientation(orientation, littleEndian = true) {
+    return concatBytes([
+        PNG_SIGNATURE,
+        buildPngChunk('eXIf', buildTiffOrientationBytes(orientation, littleEndian)),
+        buildPngChunk('IDAT', new Uint8Array(8)),
+        buildPngChunk('IEND'),
+    ]); // every CRC left as zero — the parser never checks them
+}
+
+/** A structurally real PNG with no `eXIf` chunk — what a screenshot looks like. */
 function buildPlainPng() {
-    return new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    return concatBytes([
+        PNG_SIGNATURE,
+        buildPngChunk('IHDR', new Uint8Array(13)),
+        buildPngChunk('IDAT', new Uint8Array(8)),
+        buildPngChunk('IEND'),
+    ]);
 }
 
 test('normalizeOrientation converts a HEIC photo to a normalized JPEG via createImageBitmap', async (t) => {
@@ -394,4 +419,229 @@ test('normalizeOrientation still converts WebP/BMP to JPEG even when a (hypothet
 
     assert.notEqual(result, webp);
     assert.equal(result.type, 'image/jpeg');
+});
+
+// --- reading only the metadata prefix, not the whole file ----------------
+
+/**
+ * Builds a JPEG of `SOI + [filler APP2 segments] + APP1/Exif + padding + EOI`.
+ * `app2` pushes the EXIF segment past the initial read window; `pad` makes
+ * the file large *after* the metadata, which is the shape of a real photo —
+ * tiny header, many megabytes of entropy-coded pixels.
+ */
+function buildLargeJpeg(orientation, { app2 = 0, pad = 0 } = {}) {
+    const parts = [new Uint8Array([0xff, 0xd8])]; // SOI
+
+    // A real JPEG segment maxes out at 65535 bytes, so a large filler has to
+    // be several back-to-back APP2 segments rather than one oversized one.
+    let remaining = app2;
+    while (remaining > 0) {
+        const payload = Math.min(remaining, 65533);
+        const segment = new Uint8Array(4 + payload);
+        const view = new DataView(segment.buffer);
+        view.setUint16(0, 0xffe2, false); // APP2
+        view.setUint16(2, 2 + payload, false);
+        parts.push(segment);
+        remaining -= payload;
+    }
+
+    parts.push(buildJpegWithOrientation(orientation).slice(2)); // drop its own SOI
+    if (pad) parts.push(new Uint8Array(pad));
+    parts.push(new Uint8Array([0xff, 0xd9])); // EOI
+    return concatBytes(parts);
+}
+
+/**
+ * A File-like wrapper that records the size of every read made against it,
+ * so a test can assert how much of the file was actually pulled into memory.
+ */
+function trackingFile(bytes, name, type, { withSlice = true } = {}) {
+    const file = new File([bytes], name, { type });
+    const reads = [];
+    const tracked = {
+        name,
+        type,
+        size: file.size,
+        reads,
+        get bytesRead() {
+            return reads.reduce((total, n) => total + n, 0);
+        },
+        arrayBuffer() {
+            reads.push(file.size);
+            return file.arrayBuffer();
+        },
+    };
+    if (withSlice) {
+        tracked.slice = (start, end) => {
+            reads.push(end - start);
+            return file.slice(start, end);
+        };
+    }
+    return tracked;
+}
+
+const ONE_MB = 1024 * 1024;
+
+test('a multi-megabyte photo that needs no correction is never read past its metadata', async (t) => {
+    const calls = installTrackedFakeDom();
+    t.after(uninstallFakeDom);
+
+    // The real-world cost this guards against: picking a 20-40 MB photo used
+    // to mean decoding the whole thing into an ArrayBuffer just to discover
+    // its orientation tag already said 1.
+    const file = trackingFile(buildLargeJpeg(1, { pad: 5 * ONE_MB }), 'big.jpg', 'image/jpeg');
+    const result = await normalizeOrientationWithResult(file);
+
+    assert.equal(result.status, 'not-needed');
+    assert.equal(result.orientation, 1);
+    assert.equal(calls.toBlob, 0);
+    assert.ok(file.size > 5 * ONE_MB, 'sanity check: the fixture really is large');
+    assert.ok(
+        file.bytesRead <= 64 * 1024,
+        `must read only the leading metadata, not the whole file (read ${file.bytesRead} of ${file.size} bytes)`,
+    );
+});
+
+test('EXIF that sits past the initial read window is still found, by growing the read', async (t) => {
+    const calls = installTrackedFakeDom();
+    t.after(uninstallFakeDom);
+
+    // 200 KB of other metadata (an ICC profile, say) ahead of the EXIF
+    // segment, so the first 64 KB read can't reach it.
+    const file = trackingFile(buildLargeJpeg(6, { app2: 200 * 1024, pad: 5 * ONE_MB }), 'big.jpg', 'image/jpeg');
+    const result = await normalizeOrientationWithResult(file);
+
+    assert.equal(result.status, 'normalized', 'reading a prefix must not cause a real orientation to be missed');
+    assert.equal(result.orientation, 6);
+    assert.equal(calls.createImageBitmap, 1);
+    assert.ok(file.reads.length > 1, 'the read must have grown rather than giving up');
+    assert.ok(
+        file.bytesRead < file.size,
+        `must still stop short of the whole file (read ${file.bytesRead} of ${file.size} bytes)`,
+    );
+});
+
+test('a file-like object without slice() still works, by reading it whole', async (t) => {
+    const calls = installTrackedFakeDom();
+    t.after(uninstallFakeDom);
+
+    const file = trackingFile(buildLargeJpeg(1, { pad: ONE_MB }), 'big.jpg', 'image/jpeg', { withSlice: false });
+    const result = await normalizeOrientationWithResult(file);
+
+    assert.equal(result.status, 'not-needed', 'the prefix read is an optimization, never a requirement');
+    assert.equal(result.orientation, 1);
+    assert.equal(calls.toBlob, 0);
+});
+
+// --- the result metadata: processed / not needed / failed ----------------
+
+test('normalizeOrientationWithResult reports a re-encode as normalized, with the orientation it corrected', async (t) => {
+    installFakeDocument('NORMALIZED');
+    globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+    t.after(uninstallFakeDom);
+
+    const original = new File([buildJpegWithOrientation(6)], 'photo.jpg', { type: 'image/jpeg' });
+    const result = await normalizeOrientationWithResult(original);
+
+    assert.equal(result.status, 'normalized');
+    assert.equal(result.reason, 'reencoded');
+    assert.equal(result.orientation, 6);
+    assert.equal(result.changed, true);
+    assert.notEqual(result.file, original);
+});
+
+test('normalizeOrientationWithResult tells an upright photo apart from one it could not read', async (t) => {
+    installTrackedFakeDom();
+    t.after(uninstallFakeDom);
+
+    // This is the distinction normalizeOrientation() alone cannot express:
+    // all three of these hand back the original file unchanged.
+    const upright = await normalizeOrientationWithResult(
+        new File([buildJpegWithOrientation(1)], 'upright.jpg', { type: 'image/jpeg' }),
+    );
+    assert.deepEqual(
+        { status: upright.status, reason: upright.reason, orientation: upright.orientation },
+        { status: 'not-needed', reason: 'orientation-normal', orientation: 1 },
+    );
+
+    const noExif = await normalizeOrientationWithResult(
+        new File([buildPlainJpeg()], 'screenshot.jpg', { type: 'image/jpeg' }),
+    );
+    assert.deepEqual(
+        { status: noExif.status, reason: noExif.reason },
+        { status: 'not-needed', reason: 'no-exif-orientation' },
+    );
+
+    // A JPEG whose APP1/Exif signature is real but whose TIFF block doesn't
+    // parse. Previously indistinguishable from "no orientation tag" — so an
+    // iPhone photo could stay sideways with nothing to say it hadn't been
+    // corrected. Still fails open (same file back), but now it says so.
+    const bytes = buildJpegWithOrientation(6);
+    const corrupted = new Uint8Array(bytes);
+    new DataView(corrupted.buffer).setUint32(16, 0xffffff, true);
+    const unreadable = await normalizeOrientationWithResult(
+        new File([corrupted], 'broken.jpg', { type: 'image/jpeg' }),
+    );
+    assert.deepEqual(
+        { status: unreadable.status, reason: unreadable.reason, changed: unreadable.changed },
+        { status: 'failed', reason: 'exif-unreadable', changed: false },
+    );
+});
+
+test('normalizeOrientationWithResult reports failed when the browser cannot decode the source at all', async (t) => {
+    installFakeDocument('UNUSED');
+    // Chromium/Firefox decoding a HEIC: createImageBitmap throws, and there
+    // is no <img> fallback that can read it either.
+    globalThis.createImageBitmap = async () => { throw new Error('unsupported format'); };
+    t.after(uninstallFakeDom);
+
+    const original = new File(['HEIC-BYTES'], 'IMG_0003.heic', { type: 'image/heic' });
+    const result = await normalizeOrientationWithResult(original);
+
+    assert.equal(result.status, 'failed', 'a HEIC that silently stayed HEIC must be reported, not passed off as fine');
+    assert.equal(result.reason, 'decode-failed');
+    assert.equal(result.file, original);
+    assert.equal(result.changed, false);
+});
+
+test('normalizeOrientationWithResult reports unsupported when there is no canvas to normalize with', async () => {
+    const file = new File([buildJpegWithOrientation(6)], 'photo.jpg', { type: 'image/jpeg' });
+    const result = await normalizeOrientationWithResult(file);
+
+    assert.equal(result.status, 'unsupported');
+    assert.equal(result.reason, 'no-canvas');
+    assert.equal(result.file, file);
+});
+
+test('normalizeOrientationWithResult reports deliberately untouched files as skipped', async (t) => {
+    installFakeDocument('UNUSED');
+    globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+    t.after(uninstallFakeDom);
+
+    const gif = await normalizeOrientationWithResult(new File(['GIF89a'], 'anim.gif', { type: 'image/gif' }));
+    assert.deepEqual({ status: gif.status, reason: gif.reason }, { status: 'skipped', reason: 'animated-or-vector' });
+
+    const svg = await normalizeOrientationWithResult(new File(['<svg/>'], 'icon.svg', { type: 'image/svg+xml' }));
+    assert.deepEqual({ status: svg.status, reason: svg.reason }, { status: 'skipped', reason: 'animated-or-vector' });
+
+    const pdf = await normalizeOrientationWithResult(new File(['%PDF'], 'doc.pdf', { type: 'application/pdf' }));
+    assert.deepEqual({ status: pdf.status, reason: pdf.reason }, { status: 'skipped', reason: 'unsupported-format' });
+
+    const once = await normalizeOrientationWithResult(new File([buildJpegWithOrientation(6)], 'a.jpg', { type: 'image/jpeg' }));
+    const twice = await normalizeOrientationWithResult(once.file);
+    assert.deepEqual({ status: twice.status, reason: twice.reason }, { status: 'skipped', reason: 'already-normalized' });
+});
+
+test('normalizeOrientation returns just the file that normalizeOrientationWithResult reports', async (t) => {
+    installFakeDocument('NORMALIZED');
+    globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+    t.after(uninstallFakeDom);
+
+    const original = new File([buildJpegWithOrientation(6)], 'photo.jpg', { type: 'image/jpeg' });
+    const file = await normalizeOrientation(original);
+    const result = await normalizeOrientationWithResult(original);
+
+    assert.equal(file.name, result.file.name);
+    assert.equal(file.type, result.file.type);
+    assert.equal(await arrayBufferToString(file), await arrayBufferToString(result.file));
 });

@@ -15,14 +15,38 @@
  * browser can decode HEIC at all (this is not every browser — see
  * viaImageElement() below) — it is a best-effort conversion, not a
  * guarantee. A browser that can't decode the source format at all gets the
- * original file back unchanged; check the result's `type`/`name` if your
- * code needs to know whether conversion actually happened.
+ * original file back unchanged; use normalizeOrientationWithResult() (or
+ * check the result's `type`/`name`) if your code needs to know whether
+ * conversion actually happened.
  *
  * For JPEG and PNG (the formats that don't need a format conversion),
  * the file's EXIF `Orientation` tag is checked first: a file with no EXIF
  * data at all (most screenshots and already-processed images) or an
  * orientation of 1 is returned unchanged, skipping the lossy canvas
- * re-encode entirely.
+ * re-encode entirely. Only the leading bytes of the file are read for that
+ * check (see readExifOrientation) — a 40 MB photo never gets pulled into
+ * memory in full just to find out it needs nothing done to it.
+ *
+ * ## Scope: still images only
+ *
+ * This library normalizes a *single frame*. Animated and vector formats are
+ * deliberately left untouched rather than silently flattened: GIF and SVG
+ * are returned as-is (see isNormalizableImage).
+ *
+ * The one case this cannot detect is an *animated* WebP or AVIF: it arrives
+ * declared as plain `image/webp` / `image/avif`, and the canvas pipeline
+ * below re-encodes whatever single frame the browser decoded — so an
+ * animated WebP comes back as a one-frame JPEG. If your input can include
+ * animated WebP/AVIF, filter it out before calling (e.g. in
+ * attachImagePreview()'s `validate`).
+ *
+ * ## Transparency is lost when the target is JPEG
+ *
+ * Everything that isn't PNG re-encodes to JPEG (see targetTypeFor), and
+ * JPEG has no alpha channel. A WebP, AVIF or HEIC source with transparent
+ * areas therefore loses them: the canvas is transparent black before the
+ * image is drawn onto it, so those pixels encode as **black**, not white,
+ * in the resulting JPEG. PNG sources keep their alpha (PNG stays PNG).
  */
 
 /**
@@ -52,7 +76,10 @@ function resolveImageType(file) {
 
 /**
  * @param {string} type a resolved `image/...` MIME type (see resolveImageType)
- * @returns {boolean} true if this looks like a raster image worth normalizing.
+ * @returns {boolean} true if this looks like a still raster image worth
+ *   normalizing. Note that an *animated* WebP/AVIF is indistinguishable from
+ *   a still one by MIME type alone, so it passes this check and gets
+ *   flattened to its first frame — see the module docblock.
  */
 function isNormalizableImage(type) {
     if (!type || !type.startsWith('image/')) return false;
@@ -66,7 +93,9 @@ function isNormalizableImage(type) {
  * @param {string} type original (or extension-inferred) MIME type
  * @returns {string} the MIME type to re-encode to (PNG stays PNG; everything
  *   else, including HEIC/HEIF, becomes JPEG, since that's universally
- *   displayable and most source photos are already lossy).
+ *   displayable and most source photos are already lossy). JPEG has no alpha
+ *   channel, so a transparent WebP/AVIF/HEIC loses its transparency here —
+ *   see the module docblock.
  */
 function targetTypeFor(type) {
     return type === 'image/png' ? 'image/png' : 'image/jpeg';
@@ -86,71 +115,108 @@ function targetNameFor(file, targetType) {
     return (baseName || 'image') + extension;
 }
 
+/*
+ * The three outcomes a metadata walk below can produce. Keeping "there is
+ * genuinely no Orientation tag here" distinct from "these bytes don't parse"
+ * is what lets normalizeOrientationWithResult() report `not-needed` versus
+ * `failed` honestly, instead of reporting both as "nothing to do".
+ */
+
+/** @returns {{ orientation: number|null }} a definitive answer: the tag's value, or null if the file genuinely has none. */
+function found(orientation) {
+    return { orientation };
+}
+
+/** @returns {{ unreadable: true }} these bytes aren't a valid structure of this format. */
+function unreadable() {
+    return { unreadable: true };
+}
+
+/**
+ * @param {number} need total bytes from the start of the file needed to get past where the walk stopped.
+ * @returns {{ need: number }} the walk ran out of bytes mid-structure.
+ */
+function needMore(need) {
+    return { need };
+}
+
 /**
  * Reads the TIFF IFD0 `Orientation` tag (0x0112) starting at `tiffStart`,
- * where the TIFF header ("II" or "MM" + magic 42) itself begins.
+ * where the TIFF header ("II" or "MM" + magic 42) itself begins. Callers
+ * guarantee the enclosing segment/chunk is fully present in `view`, so
+ * running past the end here means the TIFF block itself is malformed.
  *
  * @param {DataView} view
  * @param {number} tiffStart
- * @returns {number|null} 1-8, or null if absent/unreadable.
+ * @returns {{ orientation: number|null }|{ unreadable: true }}
  */
 function parseTiffOrientation(view, tiffStart) {
-    if (tiffStart + 8 > view.byteLength) return null;
+    if (tiffStart + 8 > view.byteLength) return unreadable();
 
     const byteOrderMarker = view.getUint16(tiffStart, false);
     let littleEndian;
     if (byteOrderMarker === 0x4949) littleEndian = true; // "II"
     else if (byteOrderMarker === 0x4d4d) littleEndian = false; // "MM"
-    else return null;
+    else return unreadable();
 
-    if (view.getUint16(tiffStart + 2, littleEndian) !== 42) return null;
+    if (view.getUint16(tiffStart + 2, littleEndian) !== 42) return unreadable();
 
     const ifd0Offset = view.getUint32(tiffStart + 4, littleEndian);
     const dirStart = tiffStart + ifd0Offset;
-    if (dirStart < tiffStart || dirStart + 2 > view.byteLength) return null;
+    if (dirStart < tiffStart || dirStart + 2 > view.byteLength) return unreadable();
 
     const entryCount = view.getUint16(dirStart, littleEndian);
     for (let i = 0; i < entryCount; i++) {
         const entryOffset = dirStart + 2 + i * 12;
-        if (entryOffset + 12 > view.byteLength) break;
+        if (entryOffset + 12 > view.byteLength) return unreadable();
         if (view.getUint16(entryOffset, littleEndian) === 0x0112) {
             const value = view.getUint16(entryOffset + 8, littleEndian);
-            return value >= 1 && value <= 8 ? value : null;
+            return value >= 1 && value <= 8 ? found(value) : unreadable();
         }
     }
-    return null;
+    // A well-formed IFD0 that simply carries no Orientation entry.
+    return found(null);
 }
 
 /**
  * Finds the EXIF `Orientation` tag in a JPEG's APP1 segment, without
  * parsing any other metadata.
  *
- * @param {DataView} view
- * @returns {number|null}
+ * @param {DataView} view the leading bytes of the file (possibly not all of it)
+ * @returns {{ orientation: number|null }|{ unreadable: true }|{ need: number }}
  */
 function findJpegExifOrientation(view) {
-    if (view.byteLength < 4 || view.getUint16(0, false) !== 0xffd8) return null;
+    if (view.byteLength < 4) return needMore(4);
+    if (view.getUint16(0, false) !== 0xffd8) return unreadable();
 
     let offset = 2;
-    while (offset + 4 <= view.byteLength) {
-        const marker = view.getUint16(offset, false);
-        if ((marker & 0xff00) !== 0xff00) break;
-        if (marker === 0xffd8 || marker === 0xffd9 || marker === 0xffda) break; // SOI/EOI/start-of-scan: no more metadata markers follow
+    for (;;) {
+        if (offset + 2 > view.byteLength) return needMore(offset + 2);
 
+        const marker = view.getUint16(offset, false);
+        if ((marker & 0xff00) !== 0xff00) return unreadable();
+        // SOI/EOI/start-of-scan: no more metadata markers follow, so the
+        // file genuinely carries no EXIF orientation. Checked before the
+        // length field below, since these three markers don't carry one —
+        // an empty `SOI EOI` JPEG is 4 bytes, not a truncated file.
+        if (marker === 0xffd8 || marker === 0xffd9 || marker === 0xffda) return found(null);
+
+        if (offset + 4 > view.byteLength) return needMore(offset + 4);
         const segmentLength = view.getUint16(offset + 2, false);
-        if (segmentLength < 2) break;
+        if (segmentLength < 2) return unreadable();
+        const segmentEnd = offset + 2 + segmentLength;
 
         if (marker === 0xffe1) {
+            if (segmentEnd > view.byteLength) return needMore(segmentEnd);
             const exifHeader = offset + 4;
-            const hasExifSignature = exifHeader + 6 <= view.byteLength
+            const hasExifSignature = exifHeader + 6 <= segmentEnd
                 && view.getUint32(exifHeader, false) === 0x45786966 // "Exif"
                 && view.getUint16(exifHeader + 4, false) === 0x0000;
             if (hasExifSignature) return parseTiffOrientation(view, exifHeader + 6);
         }
 
-        offset += 2 + segmentLength;
+        offset = segmentEnd;
     }
-    return null;
 }
 
 /**
@@ -158,14 +224,21 @@ function findJpegExifOrientation(view) {
  * always precedes IDAT per the PNG spec, so it's safe to stop looking once
  * image data starts).
  *
- * @param {DataView} view
- * @returns {number|null}
+ * @param {DataView} view the leading bytes of the file (possibly not all of it)
+ * @returns {{ orientation: number|null }|{ unreadable: true }|{ need: number }}
  */
 function findPngExifOrientation(view) {
-    if (view.byteLength < 8) return null;
+    if (view.byteLength < 8) return needMore(8);
+
+    const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    for (let i = 0; i < signature.length; i++) {
+        if (view.getUint8(i) !== signature[i]) return unreadable();
+    }
 
     let offset = 8; // past the 8-byte PNG signature
-    while (offset + 8 <= view.byteLength) {
+    for (;;) {
+        if (offset + 8 > view.byteLength) return needMore(offset + 8);
+
         const length = view.getUint32(offset, false);
         const type = String.fromCharCode(
             view.getUint8(offset + 4),
@@ -175,33 +248,79 @@ function findPngExifOrientation(view) {
         );
         const dataStart = offset + 8;
 
-        if (type === 'eXIf') return parseTiffOrientation(view, dataStart);
-        if (type === 'IDAT' || type === 'IEND') break;
+        if (type === 'eXIf') {
+            const dataEnd = dataStart + length;
+            if (dataEnd > view.byteLength) return needMore(dataEnd);
+            return parseTiffOrientation(view, dataStart);
+        }
+        // Per the PNG spec eXIf precedes IDAT, so once image data (or the
+        // end of the file) starts there is genuinely no orientation tag.
+        if (type === 'IDAT' || type === 'IEND') return found(null);
 
         offset = dataStart + length + 4; // skip chunk data + its trailing CRC
     }
-    return null;
 }
 
 /**
- * Reads just enough of `file` to determine its EXIF `Orientation` tag,
- * without parsing or allocating anything for the rest of the file's
- * metadata. Only JPEG and PNG are supported (the only formats
+ * How much of the file to pull in on the first read. EXIF lives in the first
+ * segment/chunk of a well-formed JPEG/PNG, and a JPEG APP1 segment can hold
+ * at most 64 KiB, so this covers essentially every real-world photo in one
+ * read. Anything unusual just costs an extra, precisely-sized read below —
+ * never a full-file load that the walk didn't actually ask for.
+ */
+const INITIAL_METADATA_BYTES = 64 * 1024;
+
+/**
+ * Reads just enough of `file` to determine its EXIF `Orientation` tag.
+ * Only the leading bytes are fetched, via file.slice(), growing the read
+ * only when the walk reports it stopped mid-structure — so picking a 40 MB
+ * photo doesn't mean decoding 40 MB into memory before finding out there's
+ * nothing to correct. Only JPEG and PNG are supported (the only formats
  * normalizeOrientation() can skip re-encoding for — see its caller).
  *
  * @param {File} file
  * @param {string} type resolved `image/...` MIME type
- * @returns {Promise<number|null>} 1-8, or null if there's no orientation tag
- *   (or the file can't be parsed) — both treated the same way by the caller.
+ * @returns {Promise<{ orientation: number|null, unreadable: boolean }>}
+ *   `unreadable` distinguishes "this file has no orientation tag" (safe to
+ *   skip re-encoding) from "we couldn't tell" (the caller still skips —
+ *   failing open — but reports it rather than claiming nothing was needed).
  */
 async function readExifOrientation(file, type) {
+    const walk = type === 'image/jpeg' ? findJpegExifOrientation
+        : type === 'image/png' ? findPngExifOrientation
+            : null;
+    if (!walk) return { orientation: null, unreadable: true };
+
+    const size = typeof file.size === 'number' ? file.size : null;
+    // Without slice() (or without a known size) there's no way to read a
+    // prefix; fall back to reading the whole file, as this used to always do.
+    const canSlice = size !== null && typeof file.slice === 'function';
+
     try {
-        const view = new DataView(await file.arrayBuffer());
-        if (type === 'image/jpeg') return findJpegExifOrientation(view);
-        if (type === 'image/png') return findPngExifOrientation(view);
-        return null;
+        let length = canSlice ? Math.min(INITIAL_METADATA_BYTES, size) : null;
+        for (;;) {
+            const source = canSlice ? file.slice(0, length) : file;
+            const result = walk(new DataView(await source.arrayBuffer()));
+
+            if (result.need === undefined) {
+                return {
+                    orientation: result.orientation === undefined ? null : result.orientation,
+                    unreadable: result.unreadable === true,
+                };
+            }
+
+            // The walk wants more bytes than we have. If we already hold the
+            // whole file, it is simply truncated or malformed.
+            if (!canSlice || result.need > size) return { orientation: null, unreadable: true };
+
+            // Grow at least geometrically, so a file full of small metadata
+            // chunks costs a handful of reads rather than one per chunk.
+            const next = Math.min(size, Math.max(result.need, length * 2));
+            if (next <= length) return { orientation: null, unreadable: true };
+            length = next;
+        }
     } catch {
-        return null;
+        return { orientation: null, unreadable: true };
     }
 }
 
@@ -251,8 +370,8 @@ async function viaCreateImageBitmap(file, targetType, quality) {
  * all, so those files come back unchanged here. Safari is an exception — it
  * decodes HEIC/HEIF natively in both <img> and createImageBitmap() — so HEIC
  * conversion is NOT guaranteed across browsers in general: check the
- * returned file's `type`/`name` (or `__orientationNormalized`) if your code
- * needs to know whether conversion actually happened.
+ * returned file's `type`/`name` (or normalizeOrientationWithResult()'s
+ * `status`) if your code needs to know whether conversion actually happened.
  */
 function viaImageElement(file, targetType, quality) {
     return new Promise((resolve, reject) => {
@@ -290,23 +409,61 @@ function viaImageElement(file, targetType, quality) {
 }
 
 /**
- * Returns a new File with EXIF orientation baked into its pixels and
- * HEIC/HEIF converted to JPEG. Returns the original file unchanged (same
- * reference) whenever there is nothing to do or normalization isn't
- * possible in the current environment — callers can always use the result
- * as a drop-in replacement for the input file.
+ * @typedef {object} NormalizeResult
+ * @property {File} file the file to use from here on — the normalized one
+ *   when `status` is 'normalized', otherwise the original, unchanged.
+ * @property {boolean} changed whether `file` is a different File than the input.
+ * @property {'normalized'|'not-needed'|'skipped'|'unsupported'|'failed'} status
+ *   - `normalized`: the pixels were re-encoded; orientation is baked in and
+ *     any format conversion to JPEG/PNG happened.
+ *   - `not-needed`: the source was read and genuinely needed nothing done.
+ *   - `skipped`: deliberately left alone (not an image, an animated/vector
+ *     format, or a file this library already normalized).
+ *   - `unsupported`: this environment has no canvas to normalize with.
+ *   - `failed`: correction may have been needed but could not be applied —
+ *     **the image may still be rotated**. This is the case that used to be
+ *     silent: a HEIC the browser can't decode, or EXIF bytes that don't parse.
+ * @property {string} reason a stable slug detailing `status`: 'reencoded',
+ *   'orientation-normal', 'no-exif-orientation', 'already-normalized',
+ *   'animated-or-vector', 'unsupported-format', 'not-a-file', 'no-canvas',
+ *   'exif-unreadable', 'decode-failed'.
+ * @property {number|null} orientation the EXIF `Orientation` value (1-8) read
+ *   from the source, or null when none was present or none was read (the
+ *   value is only read for JPEG/PNG sources, which need no format change).
+ */
+
+/**
+ * @param {File} resultFile
+ * @param {File} originalFile
+ * @returns {NormalizeResult}
+ */
+function makeResult(resultFile, originalFile, status, reason, orientation = null) {
+    return { file: resultFile, changed: resultFile !== originalFile, status, reason, orientation };
+}
+
+/**
+ * Same as normalizeOrientation(), but returns the resulting file alongside
+ * metadata saying what actually happened to it — so an app can tell "the
+ * photo was already upright" apart from "we could not correct this photo and
+ * it may still be sideways", which normalizeOrientation() alone cannot
+ * express (both give you a file back unchanged).
  *
  * @param {File} file
  * @param {{ quality?: number }} [options] JPEG/PNG re-encode quality, 0-1 (default 0.95).
- * @returns {Promise<File>}
+ * @returns {Promise<NormalizeResult>}
  */
-export async function normalizeOrientation(file, options = {}) {
-    if (!file || typeof file !== 'object') return file;
-    if (file.__orientationNormalized) return file;
+export async function normalizeOrientationWithResult(file, options = {}) {
+    if (!file || typeof file !== 'object') return makeResult(file, file, 'skipped', 'not-a-file');
+    if (file.__orientationNormalized) return makeResult(file, file, 'skipped', 'already-normalized');
 
     const type = resolveImageType(file);
-    if (!isNormalizableImage(type)) return file;
-    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return file;
+    if (!isNormalizableImage(type)) {
+        const reason = type === 'image/gif' || type === 'image/svg+xml' ? 'animated-or-vector' : 'unsupported-format';
+        return makeResult(file, file, 'skipped', reason);
+    }
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        return makeResult(file, file, 'unsupported', 'no-canvas');
+    }
 
     const targetType = targetTypeFor(type);
 
@@ -314,9 +471,17 @@ export async function normalizeOrientation(file, options = {}) {
     // whether there's actually an orientation to fix before paying for a
     // lossy re-encode. A file with no EXIF tag at all (most screenshots and
     // already-processed images) or an explicit orientation of 1 needs none.
+    let orientation = null;
     if (targetType === type) {
-        const orientation = await readExifOrientation(file, type);
-        if (orientation === null || orientation === 1) return file;
+        const exif = await readExifOrientation(file, type);
+        orientation = exif.orientation;
+        // Fail open: an unreadable header still gets the original file back,
+        // rather than blocking the upload or paying for a re-encode on a
+        // file we can't even parse — but say so, instead of passing it off
+        // as "nothing needed doing".
+        if (exif.unreadable) return makeResult(file, file, 'failed', 'exif-unreadable');
+        if (orientation === null) return makeResult(file, file, 'not-needed', 'no-exif-orientation');
+        if (orientation === 1) return makeResult(file, file, 'not-needed', 'orientation-normal', 1);
     }
 
     const quality = typeof options.quality === 'number' && options.quality > 0 && options.quality <= 1
@@ -326,7 +491,7 @@ export async function normalizeOrientation(file, options = {}) {
     if (typeof createImageBitmap === 'function') {
         try {
             const blob = await viaCreateImageBitmap(file, targetType, quality);
-            if (blob) return buildNormalizedFile(file, blob, targetType);
+            if (blob) return makeResult(buildNormalizedFile(file, blob, targetType), file, 'normalized', 'reencoded', orientation);
         } catch {
             // Falls through to the <img> path below (e.g. a format
             // createImageBitmap itself can't decode in this browser).
@@ -335,10 +500,32 @@ export async function normalizeOrientation(file, options = {}) {
 
     try {
         const blob = await viaImageElement(file, targetType, quality);
-        if (blob) return buildNormalizedFile(file, blob, targetType);
+        if (blob) return makeResult(buildNormalizedFile(file, blob, targetType), file, 'normalized', 'reencoded', orientation);
     } catch {
         // Give up quietly — the caller gets the original file back below.
     }
 
-    return file;
+    // Neither decode path worked: the browser can't read this format (HEIC
+    // outside Safari, most often) or couldn't produce a blob.
+    return makeResult(file, file, 'failed', 'decode-failed', orientation);
+}
+
+/**
+ * Returns a new File with EXIF orientation baked into its pixels and
+ * HEIC/HEIF converted to JPEG. Returns the original file unchanged (same
+ * reference) whenever there is nothing to do or normalization isn't
+ * possible in the current environment — callers can always use the result
+ * as a drop-in replacement for the input file.
+ *
+ * Because "nothing to do" and "we couldn't do it" both give you the input
+ * file back, use normalizeOrientationWithResult() when you need to tell
+ * those apart (e.g. to warn that a photo may still be sideways).
+ *
+ * @param {File} file
+ * @param {{ quality?: number }} [options] JPEG/PNG re-encode quality, 0-1 (default 0.95).
+ * @returns {Promise<File>}
+ */
+export async function normalizeOrientation(file, options = {}) {
+    const result = await normalizeOrientationWithResult(file, options);
+    return result.file;
 }
