@@ -11,6 +11,7 @@
   "files": [
     "src",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -31,11 +32,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Maatify/js-image-upRight.git"
+    "url": "git+https://github.com/Maatify-ltd/js-image-upRight.git"
   },
-  "homepage": "https://github.com/Maatify/js-image-upRight#readme",
+  "homepage": "https://github.com/Maatify-ltd/js-image-upRight#readme",
   "bugs": {
-    "url": "https://github.com/Maatify/js-image-upRight/issues"
+    "url": "https://github.com/Maatify-ltd/js-image-upRight/issues"
   },
   "engines": {
     "node": ">=20"
