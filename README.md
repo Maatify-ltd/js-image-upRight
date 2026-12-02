@@ -9,7 +9,7 @@
 [![node](https://img.shields.io/node/v/maatify-image-upright)][pkg]
 [![Monthly Downloads](https://img.shields.io/npm/dm/maatify-image-upright)][pkg-stats]
 [![Total Downloads](https://img.shields.io/npm/dt/maatify-image-upright)][pkg-stats]
-[![Stars](https://img.shields.io/github/stars/Maatify/js-image-upRight)](https://github.com/Maatify/js-image-upRight/stargazers)
+[![Stars](https://img.shields.io/github/stars/Maatify-ltd/js-image-upRight)](https://github.com/Maatify-ltd/js-image-upRight/stargazers)
 
 ---
 
@@ -24,36 +24,7 @@ A small, dependency-free client-side toolkit for handling **still image** upload
 
 No dependencies, no build step. Plain ES modules, runs directly in any modern browser.
 
-## Scope and limits
-
-Read this before wiring it into an upload flow — these are deliberate design decisions, not bugs.
-
-### Still images only
-
-This library normalizes **a single frame**. It is for photos and other still images; it is not an animation-preserving converter.
-
-- **GIF and SVG are returned untouched.** An SVG has no pixel orientation to correct, and re-rasterizing a GIF would destroy its animation, so both are skipped entirely (`status: 'skipped'`).
-- **An animated WebP or AVIF *will* be flattened.** It arrives declared as plain `image/webp` / `image/avif`, indistinguishable from a still image by MIME type, so it goes through the canvas pipeline and comes back as a **single-frame JPEG**. If your input can include animated WebP/AVIF, reject it in `validate()` before it reaches this library.
-
-### Transparency is lost when the output is JPEG
-
-Everything that isn't PNG is re-encoded to **JPEG** — including WebP, AVIF and HEIC — and JPEG has no alpha channel.
-
-A WebP or AVIF with transparent areas therefore loses them. Because a canvas starts out transparent *black*, those pixels encode as **black** in the resulting JPEG, not white — so a logo on a transparent background can come back visibly changed, sitting on a black box.
-
-| Source | Output | Transparency |
-|---|---|---|
-| PNG | PNG | **kept** |
-| WebP, AVIF | JPEG | **lost** (transparent → black) |
-| HEIC/HEIF, BMP | JPEG | lost (rarely transparent in practice) |
-| JPEG | JPEG | n/a (JPEG has none to begin with) |
-| GIF, SVG | untouched | n/a (skipped entirely) |
-
-If transparency matters for your use case, keep those files as PNG — route them around `normalizeOrientation()` based on `file.type`, or accept PNG only.
-
-### Large files are not fully read just to check them
-
-Picking a 20 or 40 MB photo does **not** pull the whole file into memory to find out whether it needs correcting. For JPEG and PNG, only the leading bytes are read (via `file.slice()`, 64 KB to start, grown only if the EXIF block genuinely sits further in) — so a photo that is already upright costs one small read and is handed straight back. A file that *does* need correcting is decoded in full, as it must be.
+Before wiring it into an upload flow, read [Scope and limits](#scope-and-limits) — it is for **still images**, and converting to JPEG drops transparency.
 
 ## Install
 
@@ -198,6 +169,37 @@ try {
 | `cancelImageRetry` | `(imgEl) => void` |
 | `uploadWithProgress` | `(url, body, options?: { method?, headers?, onProgress?, timeout? }) => { promise: Promise<{status, responseText}>, abort: () => void }` |
 
+## Scope and limits
+
+Read this before wiring it into an upload flow — these are deliberate design decisions, not bugs.
+
+### Still images only
+
+This library normalizes **a single frame**. It is for photos and other still images; it is not an animation-preserving converter.
+
+- **GIF and SVG are returned untouched.** An SVG has no pixel orientation to correct, and re-rasterizing a GIF would destroy its animation, so both are skipped entirely (`status: 'skipped'`).
+- **An animated WebP or AVIF *will* be flattened.** It arrives declared as plain `image/webp` / `image/avif`, indistinguishable from a still image by MIME type, so it goes through the canvas pipeline and comes back as a **single-frame JPEG**. If your input can include animated WebP/AVIF, reject it in `validate()` before it reaches this library.
+
+### Transparency is lost when the output is JPEG
+
+Everything that isn't PNG is re-encoded to **JPEG** — including WebP, AVIF and HEIC — and JPEG has no alpha channel.
+
+A WebP or AVIF with transparent areas therefore loses them. Because a canvas starts out transparent *black*, those pixels encode as **black** in the resulting JPEG, not white — so a logo on a transparent background can come back visibly changed, sitting on a black box.
+
+| Source | Output | Transparency |
+|---|---|---|
+| PNG | PNG | **kept** |
+| WebP, AVIF | JPEG | **lost** (transparent → black) |
+| HEIC/HEIF, BMP | JPEG | lost (rarely transparent in practice) |
+| JPEG | JPEG | n/a (JPEG has none to begin with) |
+| GIF, SVG | untouched | n/a (skipped entirely) |
+
+If transparency matters for your use case, keep those files as PNG — route them around `normalizeOrientation()` based on `file.type`, or accept PNG only.
+
+### Large files are not fully read just to check them
+
+Picking a 20 or 40 MB photo does **not** pull the whole file into memory to find out whether it needs correcting. For JPEG and PNG, only the leading bytes are read (via `file.slice()`, 64 KB to start, grown only if the EXIF block genuinely sits further in) — so a photo that is already upright costs one small read and is handed straight back. A file that *does* need correcting is decoded in full, as it must be.
+
 ## Testing
 
 ```bash
@@ -206,6 +208,11 @@ npm run test:e2e  # real-browser E2E tests (Playwright) — see e2e/README.md
 ```
 
 The unit suite fakes `createImageBitmap`/canvas/`XMLHttpRequest` entirely, so it verifies this library's own orchestration logic (calling the right functions, handling results, race-safety) but never exercises real EXIF orientation decoding or real HEIC decoding — that's delegated to the browser itself. [`e2e/`](e2e/) covers that gap with Playwright: real EXIF-rotated JPEG fixtures (one per orientation value 1-8) and a real HEIC fixture, run through `normalizeOrientation()` and `attachImagePreview()` in actual Chromium, Firefox, and WebKit, asserting the decoded pixels are genuinely upright and that a rejected selection really does leave a real `<input>`'s `FileList` in the state it claims.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Note that 0.2.0 changed what happens to a file
+`validate()` rejects — see [What happens to a file `validate()` rejects](#what-happens-to-a-file-validate-rejects).
 
 ## Why
 

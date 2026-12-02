@@ -1,0 +1,88 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] — 2026-12-02
+
+### Changed
+
+- **A file rejected by `validate()` no longer stays in the `<input>`.** It used to be
+  left there, where a plain form submit would still have sent it, while the preview
+  showed the previously accepted image. By default the last accepted file is now
+  restored, so the preview and the input agree again.
+
+  The new `invalidSelection` option picks the policy — `'restore'` (default),
+  `'clear'`, or `'keep'` for the previous behavior. `onInvalid` gained a second
+  argument reporting what was actually carried out:
+  `{ action, restoredFile, inputUpdated }`.
+
+- **An unparsable EXIF header is reported instead of being treated as "no orientation
+  tag".** It still fails open — the same file comes back and the upload is never
+  blocked — but it now surfaces as `status: 'failed'` / `reason: 'exif-unreadable'`.
+
+- `syncInputFiles(inputEl, file)` accepts `null` as the file, which empties the
+  input's selection.
+
+### Added
+
+- **`normalizeOrientationWithResult()`** — returns the file alongside
+  `{ changed, status, reason, orientation }`. `normalizeOrientation()` returns the
+  input file both when nothing needed doing *and* when correction was needed but
+  impossible, so an iPhone photo could upload sideways with nothing to say the fix
+  never ran. `status` is one of `normalized`, `not-needed`, `skipped`, `unsupported`,
+  or `failed` — the last meaning correction may have been needed and did not happen.
+
+  `attachImagePreview()` passes it to `onChange` as `meta.normalization`.
+  `normalizeOrientation()` is unchanged for existing callers.
+
+- **`timeout` option for `uploadWithProgress()`** — gives up on a hung upload instead
+  of waiting forever; the rejection carries `timedOut: true`.
+
+- Documented scope and limits in the README: this library normalizes a **single
+  frame** (an *animated* WebP/AVIF is indistinguishable by MIME type and gets
+  flattened to a one-frame JPEG), and everything that isn't PNG re-encodes to JPEG,
+  which has no alpha channel — transparent pixels come back **black**, not white.
+
+### Performance
+
+- **Large files are no longer read in full just to check them.** Picking a 20–40 MB
+  photo used to read the entire file into an `ArrayBuffer` to learn its orientation
+  tag already said 1. Only the metadata prefix is read now, via `file.slice()` —
+  64 KB to start, grown only when the EXIF block genuinely sits further in. A 5 MB
+  JPEG needing no correction costs one 64 KB read instead of 5 MB. Falls back to a
+  full read where `slice()` is unavailable.
+
+- **JPEG/PNG whose EXIF orientation is already normal skip the canvas re-encode
+  entirely.** A file with no EXIF data (most screenshots) or an explicit orientation
+  of 1 is returned untouched rather than paying for a lossy round trip.
+
+### Testing
+
+- Real-browser E2E suite (Playwright) covering EXIF orientations 1–8 against
+  committed rotated JPEG fixtures, a real HEIC fixture, and a real
+  `<input type="file">` — run against Chromium, Firefox and WebKit. 60 unit tests
+  and 45 E2E tests.
+
+## [0.1.1] — 2026-10-17
+
+### Fixed
+
+- A source re-encoded to a different format is renamed to match its real content
+  (a `.webp` re-encoded to JPEG is named `.jpg`, not left lying about its format).
+- A preview race where a slow normalization for a superseded selection could land
+  after the fact and overwrite a newer one.
+- HEIC/HEIF files reporting an empty `file.type`, as seen on some Android browsers,
+  are now detected by extension instead of being skipped.
+
+## [0.1.0] — 2026-10-17
+
+Initial release: EXIF orientation correction, HEIC/HEIF → JPEG conversion, a preview
+kept in sync with the `<input>`'s `FileList`, signed-URL retry, and upload with
+progress.
+
+[0.2.0]: https://github.com/Maatify-ltd/js-image-upRight/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/Maatify-ltd/js-image-upRight/releases/tag/v0.1.1
+[0.1.0]: https://www.npmjs.com/package/maatify-image-upright/v/0.1.0
