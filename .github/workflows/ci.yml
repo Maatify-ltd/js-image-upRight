@@ -19,7 +19,12 @@ jobs:
       - run: npm test
 
   e2e:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: `playwright install --with-deps` resolves a
+    # fixed list of apt package names per Ubuntu release, so a runner image
+    # rolling forward (24.04 -> 26.04 did exactly this) breaks the browser
+    # install with "no installation candidate" before any test runs. Bump
+    # this deliberately, together with @playwright/test.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
