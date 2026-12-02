@@ -1,12 +1,16 @@
 {
   "name": "maatify-image-upright",
-  "version": "0.2.0",
-  "description": "Client-side image upload helper: EXIF orientation correction, HEIC/HEIF conversion, a preview that always matches what gets uploaded, retrying a signed URL that briefly fails to load, and upload with progress.",
+  "version": "0.2.1",
+  "description": "Client-side image upload: fix EXIF orientation, convert HEIC/HEIF to JPEG, preview exactly what gets uploaded, and report progress. Zero dependencies.",
   "type": "module",
   "main": "src/index.js",
   "module": "src/index.js",
+  "types": "./src/index.d.ts",
   "exports": {
-    ".": "./src/index.js"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
   },
   "files": [
     "src",
@@ -16,16 +20,29 @@
   ],
   "scripts": {
     "test": "node --test",
+    "test:types": "tsc --noEmit -p typecheck/tsconfig.json",
     "test:e2e": "playwright test"
   },
   "keywords": [
     "image",
+    "image-upload",
+    "file-upload",
     "upload",
+    "upload-progress",
     "exif",
+    "exif-orientation",
+    "image-orientation",
     "orientation",
+    "auto-rotate",
     "heic",
     "heif",
+    "heic-to-jpeg",
+    "image-conversion",
+    "image-preview",
     "preview",
+    "canvas",
+    "browser",
+    "client-side",
     "retry",
     "upright"
   ],
@@ -43,6 +60,7 @@
   },
   "sideEffects": false,
   "devDependencies": {
-    "@playwright/test": "^1.45.3"
+    "@playwright/test": "^1.45.3",
+    "typescript": "^5.6.2"
   }
 }
