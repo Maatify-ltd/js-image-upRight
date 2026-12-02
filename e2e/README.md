@@ -45,10 +45,14 @@ every `*.spec.mjs` file here against Chromium, Firefox, and WebKit.
   differs across engines — see `viaImageElement()`'s doc comment in
   `../src/orientation.js`.
 - `preview.spec.mjs` — drives a real `<input type="file">` through
-  `attachImagePreview()` + `syncInputFiles()`: a normal selection, a
-  `validate()` rejection, and two selections racing (fired in the same tick,
-  not via two awaited `setInputFiles()` calls — see that test's comment for
-  why the latter can't actually reproduce the race).
+  `attachImagePreview()` + `syncInputFiles()`: a normal selection, each of
+  the three `invalidSelection` policies for a `validate()` rejection
+  (restoring the last accepted file into a real `FileList`, clearing one,
+  and opting out), and two selections racing (fired in the same tick, not
+  via two awaited `setInputFiles()` calls — see that test's comment for why
+  the latter can't actually reproduce the race). Replacing or emptying a
+  real `FileList` is exactly what the unit suite's `DataTransfer` fake
+  cannot prove.
 
 ## How the orientation fixtures were built
 

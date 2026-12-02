@@ -43,7 +43,7 @@ test.describe('attachImagePreview() + syncInputFiles() against a real <input typ
         await page.evaluate(() => window.__detach());
     });
 
-    test('a validate() rejection never touches the preview', async ({ page }) => {
+    test('a validate() rejection never touches the preview, and clears the rejected file from the input', async ({ page }) => {
         await page.goto('/e2e/pages/harness.html');
         await page.evaluate(() => {
             window.__detach = window.__attachPreview({ validate: () => false });
@@ -52,15 +52,83 @@ test.describe('attachImagePreview() + syncInputFiles() against a real <input typ
         await page.setInputFiles('#fileInput', fixture('orientation-1.jpg'));
         await page.waitForFunction(() => window.__invalidEvents.length > 0);
 
-        const [previewSrc, events, invalidEvents] = await Promise.all([
+        const [previewSrc, events, invalidMeta, inputFileCount] = await Promise.all([
             page.locator('#previewImg').evaluate((img) => img.src),
             page.evaluate(() => window.__previewEvents),
-            page.evaluate(() => window.__invalidEvents),
+            page.evaluate(() => window.__invalidMeta),
+            page.evaluate(() => document.getElementById('fileInput').files.length),
         ]);
 
-        expect(invalidEvents).toEqual(['orientation-1.jpg']);
+        expect(invalidMeta).toEqual([
+            { name: 'orientation-1.jpg', action: 'clear', restoredName: null, inputUpdated: true },
+        ]);
         expect(events).toHaveLength(0);
         expect(previewSrc).toBe('');
+        // Nothing had been accepted yet, so there is nothing to restore —
+        // the rejected file must not be left where a form submit would send it.
+        expect(inputFileCount).toBe(0);
+
+        await page.evaluate(() => window.__detach());
+    });
+
+    test('a rejection after an accepted file puts the accepted one back into a real <input>', async ({ page }) => {
+        await page.goto('/e2e/pages/harness.html');
+        await page.evaluate(() => {
+            window.__detach = window.__attachPreview({
+                validate: (file) => file.name.startsWith('orientation-6'),
+            });
+        });
+
+        await page.setInputFiles('#fileInput', fixture('orientation-6.jpg'));
+        await page.waitForFunction(() => window.__previewEvents.length > 0);
+        const previewSrc = await page.locator('#previewImg').evaluate((img) => img.src);
+
+        await page.setInputFiles('#fileInput', fixture('orientation-8.jpg'));
+        await page.waitForFunction(() => window.__invalidEvents.length > 0);
+
+        const [invalidMeta, inputFile, previewAfter, events] = await Promise.all([
+            page.evaluate(() => window.__invalidMeta),
+            page.evaluate(() => {
+                const file = document.getElementById('fileInput').files[0];
+                return file ? { name: file.name, type: file.type } : null;
+            }),
+            page.locator('#previewImg').evaluate((img) => img.src),
+            page.evaluate(() => window.__previewEvents),
+        ]);
+
+        expect(invalidMeta).toEqual([
+            { name: 'orientation-8.jpg', action: 'restore', restoredName: 'orientation-6.jpg', inputUpdated: true },
+        ]);
+        // What the preview shows and what the input would submit must still
+        // be the same file after the rejection.
+        expect(inputFile).toEqual({ name: 'orientation-6.jpg', type: 'image/jpeg' });
+        expect(previewAfter).toBe(previewSrc);
+        expect(events).toHaveLength(1);
+
+        await page.evaluate(() => window.__detach());
+    });
+
+    test("invalidSelection: 'keep' opts out and leaves the rejected file in the input", async ({ page }) => {
+        await page.goto('/e2e/pages/harness.html');
+        await page.evaluate(() => {
+            window.__detach = window.__attachPreview({ validate: () => false, invalidSelection: 'keep' });
+        });
+
+        await page.setInputFiles('#fileInput', fixture('orientation-1.jpg'));
+        await page.waitForFunction(() => window.__invalidEvents.length > 0);
+
+        const [invalidMeta, inputFileName] = await Promise.all([
+            page.evaluate(() => window.__invalidMeta),
+            page.evaluate(() => {
+                const file = document.getElementById('fileInput').files[0];
+                return file ? file.name : null;
+            }),
+        ]);
+
+        expect(invalidMeta).toEqual([
+            { name: 'orientation-1.jpg', action: 'keep', restoredName: null, inputUpdated: false },
+        ]);
+        expect(inputFileName).toBe('orientation-1.jpg');
 
         await page.evaluate(() => window.__detach());
     });

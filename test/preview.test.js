@@ -292,3 +292,155 @@ test('syncInputFiles returns false and leaves input.files alone without DataTran
         uninstallFakes();
     }
 });
+
+// --- what happens to the <input> when validate() rejects a selection -----
+
+/**
+ * Selects `file` on `input` and runs the wired change handler to completion.
+ */
+async function select(input, file) {
+    input.files = file ? [file] : [];
+    await input.triggerChange();
+    await flushMicrotasks();
+}
+
+test('a rejected selection restores the last accepted file, so the input and the preview agree again', async (t) => {
+    installFakes();
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    let invalidMeta = null;
+    attachImagePreview(input, img, {
+        validate: (file) => file.name === 'good.svg',
+        onInvalid: (file, meta) => { invalidMeta = meta; },
+    });
+
+    const accepted = svgFile('good.svg');
+    await select(input, accepted);
+    const previewSrc = img.src;
+
+    await select(input, svgFile('bad.svg'));
+
+    assert.equal(input.files[0], accepted, 'the rejected file must not be left sitting in the input');
+    assert.equal(img.src, previewSrc, 'the preview still shows the accepted file');
+    assert.deepEqual(invalidMeta, { action: 'restore', restoredFile: accepted, inputUpdated: true });
+});
+
+test('a rejected first selection, with nothing accepted yet, empties the input instead', async (t) => {
+    installFakes();
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    let invalidMeta = null;
+    attachImagePreview(input, img, {
+        validate: () => false,
+        onInvalid: (file, meta) => { invalidMeta = meta; },
+    });
+
+    await select(input, svgFile('bad.svg'));
+
+    assert.deepEqual(input.files, [], 'nothing to restore, so the rejected file is cleared');
+    assert.equal(img.src, '');
+    assert.deepEqual(invalidMeta, { action: 'clear', restoredFile: null, inputUpdated: true });
+});
+
+test("invalidSelection: 'clear' empties the input even when an earlier file was accepted", async (t) => {
+    installFakes();
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    let invalidMeta = null;
+    attachImagePreview(input, img, {
+        invalidSelection: 'clear',
+        validate: (file) => file.name === 'good.svg',
+        onInvalid: (file, meta) => { invalidMeta = meta; },
+    });
+
+    await select(input, svgFile('good.svg'));
+    await select(input, svgFile('bad.svg'));
+
+    assert.deepEqual(input.files, []);
+    assert.deepEqual(invalidMeta, { action: 'clear', restoredFile: null, inputUpdated: true });
+});
+
+test("invalidSelection: 'keep' leaves the rejected file in the input for the app to deal with", async (t) => {
+    installFakes();
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    let invalidMeta = null;
+    attachImagePreview(input, img, {
+        invalidSelection: 'keep',
+        validate: (file) => file.name === 'good.svg',
+        onInvalid: (file, meta) => { invalidMeta = meta; },
+    });
+
+    await select(input, svgFile('good.svg'));
+    const rejected = svgFile('bad.svg');
+    await select(input, rejected);
+
+    assert.equal(input.files[0], rejected, 'opting out must genuinely leave the input alone');
+    assert.deepEqual(invalidMeta, { action: 'keep', restoredFile: null, inputUpdated: false });
+});
+
+test('a rejection reports action "keep" when the browser does not allow replacing the FileList', async (t) => {
+    installFakes({ withDataTransfer: false });
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    let invalidMeta = null;
+    attachImagePreview(input, img, {
+        validate: () => false,
+        onInvalid: (file, meta) => { invalidMeta = meta; },
+    });
+
+    const rejected = svgFile('bad.svg');
+    await select(input, rejected);
+
+    assert.equal(input.files[0], rejected);
+    assert.deepEqual(
+        invalidMeta,
+        { action: 'keep', restoredFile: null, inputUpdated: false },
+        'the reported action must be what actually happened, not what was asked for',
+    );
+});
+
+test('onInvalid still works for callers that only declared the (file) parameter', async (t) => {
+    installFakes();
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    const seen = [];
+    attachImagePreview(input, img, {
+        validate: () => false,
+        onInvalid: (file) => seen.push(file.name),
+    });
+
+    await select(input, svgFile('bad.svg'));
+
+    assert.deepEqual(seen, ['bad.svg']);
+});
+
+test('onChange reports what normalizeOrientation() actually did to the file', async (t) => {
+    installFakes();
+    t.after(uninstallFakes);
+
+    const input = fakeInput();
+    const img = { src: '' };
+    let meta = null;
+    attachImagePreview(input, img, { onChange: (f, m) => { meta = m; } });
+
+    // SVG is deliberately left alone — the preview must pass that through
+    // rather than implying the file was processed.
+    await select(input, svgFile('icon.svg'));
+
+    assert.equal(meta.normalization.status, 'skipped');
+    assert.equal(meta.normalization.reason, 'animated-or-vector');
+    assert.equal(meta.normalization.changed, false);
+});

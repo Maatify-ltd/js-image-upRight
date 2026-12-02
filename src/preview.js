@@ -1,4 +1,4 @@
-import { normalizeOrientation } from './orientation.js';
+import { normalizeOrientationWithResult } from './orientation.js';
 
 /**
  * Reads a File/Blob as a data: URL.
@@ -23,19 +23,51 @@ export function readFileAsDataURL(file) {
  * submission rather than sending the file you got from `onChange` directly.
  *
  * @param {HTMLInputElement} inputEl
- * @param {File} file
+ * @param {File|null} [file] the file to put in the input, or null/omitted to
+ *   empty the input's selection entirely.
  * @returns {boolean} whether the swap succeeded
  */
 export function syncInputFiles(inputEl, file) {
     if (typeof DataTransfer === 'undefined') return false;
     try {
         const transfer = new DataTransfer();
-        transfer.items.add(file);
+        if (file) transfer.items.add(file);
         inputEl.files = transfer.files;
         return true;
     } catch {
         return false;
     }
+}
+
+/**
+ * Decides what the <input> should hold after `validate()` rejected the newly
+ * selected file. Without this the input keeps the rejected file: the preview
+ * would still show the previously accepted image while a plain form submit
+ * would send the rejected one — exactly the preview/upload mismatch this
+ * module exists to prevent.
+ *
+ * @param {HTMLInputElement} input
+ * @param {'restore'|'clear'|'keep'} mode
+ * @param {File|null} lastAcceptedFile
+ * @returns {{ action: 'restore'|'clear'|'keep', restoredFile: File|null, inputUpdated: boolean }}
+ *   the action actually carried out — 'keep' when the input was left as-is,
+ *   either because that was asked for or because this browser doesn't allow
+ *   replacing a FileList (`inputUpdated: false`).
+ */
+function resolveInvalidSelection(input, mode, lastAcceptedFile) {
+    if (mode === 'keep') return { action: 'keep', restoredFile: null, inputUpdated: false };
+
+    // 'restore' degrades to 'clear' when nothing was ever accepted — there
+    // is no earlier selection to put back.
+    const fileToRestore = mode === 'restore' ? lastAcceptedFile : null;
+    const inputUpdated = syncInputFiles(input, fileToRestore);
+    if (!inputUpdated) return { action: 'keep', restoredFile: null, inputUpdated: false };
+
+    return {
+        action: fileToRestore ? 'restore' : 'clear',
+        restoredFile: fileToRestore,
+        inputUpdated: true,
+    };
 }
 
 /**
@@ -49,20 +81,38 @@ export function syncInputFiles(inputEl, file) {
  * normalized one) — so a slow normalization for a since-superseded selection
  * can never land after the fact and overwrite a newer or reverted selection.
  *
+ * When `validate()` rejects a selection, the input is put back in a state
+ * that matches the preview — see `invalidSelection`. A selection the user
+ * empties themselves (cancelling the file dialog in a browser that clears
+ * the input) is left alone: the preview keeps showing the last accepted
+ * image, and the input holds nothing.
+ *
  * @param {HTMLInputElement} inputEl
  * @param {HTMLImageElement} imgEl
  * @param {{
  *   validate?: (file: File) => boolean,
- *   onInvalid?: (file: File) => void,
- *   onChange?: (file: File, meta: { filesSynced: boolean }) => void,
+ *   onInvalid?: (file: File, meta: { action: 'restore'|'clear'|'keep', restoredFile: File|null, inputUpdated: boolean }) => void,
+ *   onChange?: (file: File, meta: { filesSynced: boolean, normalization: import('./orientation.js').NormalizeResult }) => void,
+ *   invalidSelection?: 'restore'|'clear'|'keep',
  *   quality?: number,
- * }} [options]
+ * }} [options] `invalidSelection` picks what happens to a rejected selection:
+ *   - `'restore'` (default) puts the last accepted file back into the input,
+ *     so the input and the preview agree again. With nothing accepted yet it
+ *     empties the input, same as `'clear'`.
+ *   - `'clear'` empties the input, so a rejected file can never be submitted.
+ *   - `'keep'` leaves the rejected file in the input — the pre-0.2.0
+ *     behavior; your own code is then responsible for blocking the upload.
  * @returns {() => void} detach function; removes the wired listener and
  *   releases the current preview's object URL, if any.
  */
 export function attachImagePreview(inputEl, imgEl, options = {}) {
     let requestId = 0;
     let currentObjectUrl = null;
+    let lastAcceptedFile = null;
+
+    const invalidSelectionMode = options.invalidSelection === 'keep' || options.invalidSelection === 'clear'
+        ? options.invalidSelection
+        : 'restore';
 
     function releaseCurrentObjectUrl() {
         if (currentObjectUrl) {
@@ -82,12 +132,14 @@ export function attachImagePreview(inputEl, imgEl, options = {}) {
         if (!selectedFile) return;
 
         if (typeof options.validate === 'function' && !options.validate(selectedFile)) {
-            if (typeof options.onInvalid === 'function') options.onInvalid(selectedFile);
+            const outcome = resolveInvalidSelection(input, invalidSelectionMode, lastAcceptedFile);
+            if (typeof options.onInvalid === 'function') options.onInvalid(selectedFile, outcome);
             return;
         }
 
-        const normalized = await normalizeOrientation(selectedFile, { quality: options.quality });
+        const normalization = await normalizeOrientationWithResult(selectedFile, { quality: options.quality });
         if (thisRequestId !== requestId) return;
+        const normalized = normalization.file;
 
         const filesSynced = syncInputFiles(input, normalized);
 
@@ -116,8 +168,9 @@ export function attachImagePreview(inputEl, imgEl, options = {}) {
         releaseCurrentObjectUrl();
         currentObjectUrl = supportsObjectUrl ? previewSrc : null;
         imgEl.src = previewSrc;
+        lastAcceptedFile = normalized;
 
-        if (typeof options.onChange === 'function') options.onChange(normalized, { filesSynced });
+        if (typeof options.onChange === 'function') options.onChange(normalized, { filesSynced, normalization });
     };
 
     inputEl.addEventListener('change', handleChange);

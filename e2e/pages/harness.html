@@ -8,20 +8,27 @@
 <input type="file" id="fileInput" />
 <img id="previewImg" alt="preview" />
 <script type="module">
-    import { normalizeOrientation, attachImagePreview } from '/src/index.js';
+    import { normalizeOrientation, normalizeOrientationWithResult, attachImagePreview } from '/src/index.js';
 
-    window.__upright = { normalizeOrientation, attachImagePreview };
+    window.__upright = { normalizeOrientation, normalizeOrientationWithResult, attachImagePreview };
     window.__previewEvents = [];
     window.__invalidEvents = [];
+    window.__invalidMeta = [];
 
     window.__attachPreview = (options = {}) => {
         const input = document.getElementById('fileInput');
         const img = document.getElementById('previewImg');
         return attachImagePreview(input, img, {
             ...options,
-            onInvalid: (file) => {
+            onInvalid: (file, meta) => {
                 window.__invalidEvents.push(file.name);
-                if (typeof options.onInvalid === 'function') options.onInvalid(file);
+                window.__invalidMeta.push({
+                    name: file.name,
+                    action: meta.action,
+                    restoredName: meta.restoredFile ? meta.restoredFile.name : null,
+                    inputUpdated: meta.inputUpdated,
+                });
+                if (typeof options.onInvalid === 'function') options.onInvalid(file, meta);
             },
             onChange: (file, meta) => {
                 window.__previewEvents.push({
@@ -29,6 +36,9 @@
                     type: file.type,
                     size: file.size,
                     filesSynced: meta.filesSynced,
+                    status: meta.normalization.status,
+                    reason: meta.normalization.reason,
+                    orientation: meta.normalization.orientation,
                 });
                 if (typeof options.onChange === 'function') options.onChange(file, meta);
             },
