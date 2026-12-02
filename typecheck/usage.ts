@@ -2,6 +2,10 @@
  * Compile-only check that the shipped .d.ts files describe the real API.
  * Never executed — `npm run test:types` type-checks it under `strict`, so
  * declarations that drift from src/ fail here instead of in someone's app.
+ *
+ * Deliberately NOT under test/: `node --test` discovers every file beneath a
+ * `test/` directory and would run this one, whose `declare const`s have no
+ * runtime value at all.
  */
 import {
     attachImagePreview,
@@ -12,13 +16,13 @@ import {
     readFileAsDataURL,
     syncInputFiles,
     uploadWithProgress,
-} from '../../src/index.js';
+} from '../src/index.js';
 import type {
     InvalidSelectionMode,
     NormalizeResult,
     NormalizeStatus,
     UploadError,
-} from '../../src/index.js';
+} from '../src/index.js';
 
 declare const file: File;
 declare const input: HTMLInputElement;

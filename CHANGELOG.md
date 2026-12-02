@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Statuses and reasons are modelled as string unions, so a `switch` over
   `NormalizeResult['status']` can be checked for exhaustiveness.
 
-  A compile-only usage file (`test/types/usage.ts`) is type-checked under
+  A compile-only usage file (`typecheck/usage.ts`) is type-checked under
   `strict` by `npm run test:types` in CI, so declarations that drift from the
   source fail the build rather than someone's editor.
 
