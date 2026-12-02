@@ -5,6 +5,26 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-12-02
+
+### Added
+
+- **TypeScript declarations.** The package now ships `.d.ts` files for every
+  export and declares them through the `exports` map, so editors and `tsc`
+  pick them up with no `@types/` package and no `skipLibCheck` workaround.
+  Statuses and reasons are modelled as string unions, so a `switch` over
+  `NormalizeResult['status']` can be checked for exhaustiveness.
+
+  A compile-only usage file (`test/types/usage.ts`) is type-checked under
+  `strict` by `npm run test:types` in CI, so declarations that drift from the
+  source fail the build rather than someone's editor.
+
+### Changed
+
+- npm `description` and `keywords` rewritten to match how people actually
+  search — the description was long enough to be truncated in npm's search
+  listings and led with words nobody types. No behavior change.
+
 ## [0.2.0] — 2026-12-02
 
 ### Changed
@@ -83,6 +103,7 @@ Initial release: EXIF orientation correction, HEIC/HEIF → JPEG conversion, a p
 kept in sync with the `<input>`'s `FileList`, signed-URL retry, and upload with
 progress.
 
+[0.2.1]: https://github.com/Maatify-ltd/js-image-upRight/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Maatify-ltd/js-image-upRight/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Maatify-ltd/js-image-upRight/releases/tag/v0.1.1
 [0.1.0]: https://www.npmjs.com/package/maatify-image-upright/v/0.1.0

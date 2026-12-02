@@ -200,10 +200,22 @@ If transparency matters for your use case, keep those files as PNG — route the
 
 Picking a 20 or 40 MB photo does **not** pull the whole file into memory to find out whether it needs correcting. For JPEG and PNG, only the leading bytes are read (via `file.slice()`, 64 KB to start, grown only if the EXIF block genuinely sits further in) — so a photo that is already upright costs one small read and is handed straight back. A file that *does* need correcting is decoded in full, as it must be.
 
+## TypeScript
+
+Type declarations ship with the package — no `@types/` install, nothing to configure:
+
+```ts
+import { normalizeOrientationWithResult } from 'maatify-image-upright';
+import type { NormalizeResult, NormalizeStatus } from 'maatify-image-upright';
+```
+
+`status` and `reason` are string unions rather than plain `string`, so a `switch` over a result can be checked for exhaustiveness — add a status upstream and your handler stops compiling until you cover it.
+
 ## Testing
 
 ```bash
 npm test          # unit tests (node --test) — fast, no browser required
+npm run test:types # type-check the shipped .d.ts against a strict usage file
 npm run test:e2e  # real-browser E2E tests (Playwright) — see e2e/README.md
 ```
 

@@ -16,7 +16,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      - run: npm ci
       - run: npm test
+      - run: npm run test:types
 
   e2e:
     # Pinned, not ubuntu-latest: `playwright install --with-deps` resolves a
