@@ -1,6 +1,6 @@
 {
   "name": "maatify-image-upright",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Client-side image upload: fix EXIF orientation, convert HEIC/HEIF to JPEG, preview exactly what gets uploaded, and report progress. Zero dependencies.",
   "type": "module",
   "main": "src/index.js",

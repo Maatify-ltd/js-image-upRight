@@ -38,8 +38,14 @@ async function arrayBufferToString(blobLike) {
     return Buffer.from(await blobLike.arrayBuffer()).toString('utf8');
 }
 
-/** A minimal 26-byte TIFF IFD0 with a single Orientation (0x0112) entry. */
-function buildTiffOrientationBytes(orientation, littleEndian = true) {
+/**
+ * A minimal 26-byte TIFF IFD0 with a single Orientation (0x0112) entry.
+ * `entry` bends that entry out of shape for the malformed-entry tests: its
+ * field `type`, its `count`, a `second` SHORT stored after the value, and
+ * where IFD0 claims to start (`ifd0Offset`).
+ */
+function buildTiffOrientationBytes(orientation, littleEndian = true, entry = {}) {
+    const { type = 3, count = 1, second = 0, ifd0Offset = 8 } = entry;
     const buffer = new ArrayBuffer(26);
     const view = new DataView(buffer);
     if (littleEndian) {
@@ -50,19 +56,20 @@ function buildTiffOrientationBytes(orientation, littleEndian = true) {
         view.setUint8(1, 0x4d); // "MM"
     }
     view.setUint16(2, 42, littleEndian);
-    view.setUint32(4, 8, littleEndian); // IFD0 starts right after the 8-byte header
+    view.setUint32(4, ifd0Offset, littleEndian); // IFD0 starts right after the 8-byte header
     view.setUint16(8, 1, littleEndian); // 1 entry
     view.setUint16(10, 0x0112, littleEndian); // tag: Orientation
-    view.setUint16(12, 3, littleEndian); // type: SHORT
-    view.setUint32(14, 1, littleEndian); // count: 1
+    view.setUint16(12, type, littleEndian); // type: SHORT
+    view.setUint32(14, count, littleEndian); // count: 1
     view.setUint16(18, orientation, littleEndian); // value
+    view.setUint16(20, second, littleEndian); // a second SHORT, only meaningful when count is 2
     view.setUint32(22, 0, littleEndian); // next IFD offset: none
     return new Uint8Array(buffer);
 }
 
 /** A JPEG with a real SOI + APP1/Exif segment carrying the given orientation. */
-function buildJpegWithOrientation(orientation, littleEndian = true) {
-    const tiff = buildTiffOrientationBytes(orientation, littleEndian);
+function buildJpegWithOrientation(orientation, littleEndian = true, entry = {}) {
+    const tiff = buildTiffOrientationBytes(orientation, littleEndian, entry);
     const exifBlockLength = 6 + tiff.length; // "Exif\0\0" + TIFF
     const app1Length = 2 + exifBlockLength; // length field counts itself
     const bytes = new Uint8Array(2 + 2 + 2 + exifBlockLength);
@@ -102,10 +109,10 @@ function concatBytes(parts) {
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 /** A PNG with a real `eXIf` chunk carrying the given orientation. */
-function buildPngWithOrientation(orientation, littleEndian = true) {
+function buildPngWithOrientation(orientation, littleEndian = true, entry = {}) {
     return concatBytes([
         PNG_SIGNATURE,
-        buildPngChunk('eXIf', buildTiffOrientationBytes(orientation, littleEndian)),
+        buildPngChunk('eXIf', buildTiffOrientationBytes(orientation, littleEndian, entry)),
         buildPngChunk('IDAT', new Uint8Array(8)),
         buildPngChunk('IEND'),
     ]); // every CRC left as zero — the parser never checks them
@@ -586,6 +593,63 @@ test('normalizeOrientationWithResult tells an upright photo apart from one it co
         { status: unreadable.status, reason: unreadable.reason, changed: unreadable.changed },
         { status: 'failed', reason: 'exif-unreadable', changed: false },
     );
+});
+
+test('an Orientation entry that is not exactly one SHORT, or a directory outside its block, is unreadable and never acted on', async (t) => {
+    installFakeDocument('SHOULD-NOT-BE-USED');
+    let decodes = 0;
+    globalThis.createImageBitmap = async () => {
+        decodes++;
+        return { width: 10, height: 20, close() {} };
+    };
+    t.after(uninstallFakeDom);
+
+    // A JPEG whose APP1 segment ends `cut` bytes early, with as many bytes of
+    // scan data after it: IFD0 is still inside the buffer that was read, but
+    // its last bytes now belong to the next segment, not to the EXIF block.
+    function jpegWithShortApp1(cut) {
+        const bytes = buildJpegWithOrientation(6);
+        const view = new DataView(bytes.buffer);
+        view.setUint16(4, view.getUint16(4, false) - cut, false);
+        return concatBytes([bytes.slice(0, bytes.length - cut), new Uint8Array([0xff, 0xda]), bytes.slice(bytes.length - cut)]);
+    }
+
+    const malformed = {
+        'count 2, values [6, 1]': buildJpegWithOrientation(6, true, { count: 2, second: 1 }),
+        'count 2, big-endian': buildJpegWithOrientation(6, false, { count: 2, second: 1 }),
+        'count 0': buildJpegWithOrientation(6, true, { count: 0 }),
+        'type LONG': buildJpegWithOrientation(6, true, { type: 4 }),
+        'type SSHORT': buildJpegWithOrientation(6, true, { type: 8 }),
+        'IFD0 inside the TIFF header': buildJpegWithOrientation(6, true, { ifd0Offset: 4 }),
+        'Orientation entry running past the APP1 segment': jpegWithShortApp1(6),
+        'PNG eXIf with count 2': buildPngWithOrientation(6, true, { count: 2, second: 1 }),
+    };
+    for (const [label, bytes] of Object.entries(malformed)) {
+        const type = label.startsWith('PNG') ? 'image/png' : 'image/jpeg';
+        const original = new File([bytes], label.startsWith('PNG') ? 'photo.png' : 'photo.jpg', { type });
+        const result = await normalizeOrientationWithResult(original);
+        assert.deepEqual(
+            { file: result.file === original, status: result.status, reason: result.reason, changed: result.changed },
+            { file: true, status: 'failed', reason: 'exif-unreadable', changed: false },
+            label,
+        );
+    }
+    assert.equal(decodes, 0, 'a malformed Orientation entry must never trigger a re-encode');
+
+    // The control: the same builders, left well-formed, are read and corrected.
+    for (const [label, original] of [
+        ['JPEG', new File([buildJpegWithOrientation(6)], 'photo.jpg', { type: 'image/jpeg' })],
+        ['JPEG big-endian', new File([buildJpegWithOrientation(6, false)], 'photo.jpg', { type: 'image/jpeg' })],
+        ['PNG', new File([buildPngWithOrientation(6)], 'photo.png', { type: 'image/png' })],
+    ]) {
+        const result = await normalizeOrientationWithResult(original);
+        assert.deepEqual(
+            { status: result.status, orientation: result.orientation, changed: result.changed },
+            { status: 'normalized', orientation: 6, changed: true },
+            label,
+        );
+    }
+    assert.equal(decodes, 3);
 });
 
 test('normalizeOrientationWithResult reports failed when the browser cannot decode the source at all', async (t) => {

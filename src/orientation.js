@@ -140,18 +140,29 @@ function needMore(need) {
     return { need };
 }
 
+/** TIFF field type SHORT: an unsigned 16-bit integer, the only type EXIF allows for `Orientation`. */
+const TIFF_TYPE_SHORT = 3;
+
 /**
- * Reads the TIFF IFD0 `Orientation` tag (0x0112) starting at `tiffStart`,
- * where the TIFF header ("II" or "MM" + magic 42) itself begins. Callers
- * guarantee the enclosing segment/chunk is fully present in `view`, so
- * running past the end here means the TIFF block itself is malformed.
+ * Reads the TIFF IFD0 `Orientation` tag (0x0112) of the TIFF block that
+ * occupies `[tiffStart, tiffEnd)`: the TIFF header ("II" or "MM" + magic 42)
+ * begins at `tiffStart`, and `tiffEnd` is where the enclosing JPEG APP1
+ * segment or PNG `eXIf` chunk ends. Callers guarantee that range is fully
+ * present in `view`. Every read stays inside it, so an IFD pointing past the
+ * block (into the next segment, or the image data) is malformed rather than
+ * read from whatever bytes happen to follow.
+ *
+ * The entry has to be exactly what EXIF defines — type SHORT, count 1, a
+ * value from 1 to 8. Anything else is unreadable, never a value to act on:
+ * an entry claiming two values (`count: 2`, `[6, 1]`) is not "orientation 6".
  *
  * @param {DataView} view
  * @param {number} tiffStart
+ * @param {number} tiffEnd
  * @returns {{ orientation: number|null }|{ unreadable: true }}
  */
-function parseTiffOrientation(view, tiffStart) {
-    if (tiffStart + 8 > view.byteLength) return unreadable();
+function parseTiffOrientation(view, tiffStart, tiffEnd) {
+    if (tiffStart + 8 > tiffEnd) return unreadable();
 
     const byteOrderMarker = view.getUint16(tiffStart, false);
     let littleEndian;
@@ -161,18 +172,27 @@ function parseTiffOrientation(view, tiffStart) {
 
     if (view.getUint16(tiffStart + 2, littleEndian) !== 42) return unreadable();
 
+    // IFD0 cannot start inside the 8-byte header it is announced by.
     const ifd0Offset = view.getUint32(tiffStart + 4, littleEndian);
+    if (ifd0Offset < 8) return unreadable();
     const dirStart = tiffStart + ifd0Offset;
-    if (dirStart < tiffStart || dirStart + 2 > view.byteLength) return unreadable();
+    if (dirStart + 2 > tiffEnd) return unreadable();
 
+    // The whole directory has to be inside the block, not just the entries
+    // read before Orientation turns up.
     const entryCount = view.getUint16(dirStart, littleEndian);
+    if (dirStart + 2 + entryCount * 12 > tiffEnd) return unreadable();
+
     for (let i = 0; i < entryCount; i++) {
         const entryOffset = dirStart + 2 + i * 12;
-        if (entryOffset + 12 > view.byteLength) return unreadable();
-        if (view.getUint16(entryOffset, littleEndian) === 0x0112) {
-            const value = view.getUint16(entryOffset + 8, littleEndian);
-            return value >= 1 && value <= 8 ? found(value) : unreadable();
-        }
+        if (view.getUint16(entryOffset, littleEndian) !== 0x0112) continue;
+
+        const type = view.getUint16(entryOffset + 2, littleEndian);
+        const count = view.getUint32(entryOffset + 4, littleEndian);
+        if (type !== TIFF_TYPE_SHORT || count !== 1) return unreadable();
+        // A single SHORT sits left-justified in the 4-byte value field.
+        const value = view.getUint16(entryOffset + 8, littleEndian);
+        return value >= 1 && value <= 8 ? found(value) : unreadable();
     }
     // A well-formed IFD0 that simply carries no Orientation entry.
     return found(null);
@@ -212,7 +232,7 @@ function findJpegExifOrientation(view) {
             const hasExifSignature = exifHeader + 6 <= segmentEnd
                 && view.getUint32(exifHeader, false) === 0x45786966 // "Exif"
                 && view.getUint16(exifHeader + 4, false) === 0x0000;
-            if (hasExifSignature) return parseTiffOrientation(view, exifHeader + 6);
+            if (hasExifSignature) return parseTiffOrientation(view, exifHeader + 6, segmentEnd);
         }
 
         offset = segmentEnd;
@@ -251,7 +271,7 @@ function findPngExifOrientation(view) {
         if (type === 'eXIf') {
             const dataEnd = dataStart + length;
             if (dataEnd > view.byteLength) return needMore(dataEnd);
-            return parseTiffOrientation(view, dataStart);
+            return parseTiffOrientation(view, dataStart, dataEnd);
         }
         // Per the PNG spec eXIf precedes IDAT, so once image data (or the
         // end of the file) starts there is genuinely no orientation tag.

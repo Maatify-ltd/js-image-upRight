@@ -120,6 +120,8 @@ upload(file); // always safe to use, whatever the status
 | `'unsupported'` | This environment has no canvas to normalize with. | `no-canvas` |
 | `'failed'` | **Correction may have been needed and did not happen.** | `decode-failed`, `exif-unreadable` |
 
+`exif-unreadable` also covers an `Orientation` entry that is not exactly one `SHORT` from 1 to 8, and an EXIF directory that runs outside the JPEG APP1 segment or PNG `eXIf` chunk holding it: such a value is never acted on.
+
 `normalizeOrientation()` is simply `(await normalizeOrientationWithResult(file, options)).file`, so switching between them costs nothing.
 
 ### Retry a signed URL that might briefly 404 right after upload
