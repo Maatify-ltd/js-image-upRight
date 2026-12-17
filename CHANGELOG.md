@@ -5,6 +5,20 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] — 2026-12-17
+
+### Fixed
+
+- **A malformed EXIF `Orientation` entry is no longer acted on.** The reader took
+  the first 16-bit value of any entry tagged `0x0112`, whatever its field type or
+  count, so an entry declaring two values (`count: 2`, `[6, 1]`) was read as
+  orientation 6 and the photo was rotated. The entry now has to be exactly what EXIF
+  defines — one `SHORT` from 1 to 8 — and IFD0, with its whole entry table, has to
+  lie inside the JPEG APP1 segment or PNG `eXIf` chunk that holds it, rather than
+  running on into the bytes that follow. Anything else is reported as
+  `status: 'failed'` / `reason: 'exif-unreadable'` and the original file comes back
+  without a re-encode, the same fail-open path as any other unparsable header.
+
 ## [0.2.1] — 2026-12-02
 
 ### Added
